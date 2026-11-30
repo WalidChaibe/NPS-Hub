@@ -2008,6 +2008,91 @@ with tab6:
                     st.download_button("📥 Download ZIP", data=st.session_state["opl_zip_bytes"],
                                        file_name=st.session_state.get("opl_zip_name", "OPLs.zip"),
                                        mime="application/zip", key="opl_zip_dl")
+
+            # ── 🎬 One video for the TV: plug a USB stick in, press play ──
+            with st.expander(f"🎬 Slideshow video for the TV (MP4) — {len([o for o in filtered_opls if _opl_status(o) == 'Approved'])} OPLs", expanded=False):
+                st.caption("Makes ONE video of the OPLs matching the filters: each OPL shown in each chosen language. "
+                           "Copy the MP4 to a USB stick, plug it into the TV, play it on repeat.")
+                _v_list = [o for o in filtered_opls if _opl_status(o) == "Approved"]
+                _vc1, _vc2 = st.columns([3, 1])
+                _v_langs = _vc1.multiselect("Languages", _OPL_LANG_ORDER, default=_OPL_LANG_ORDER,
+                                            format_func=lambda L: _OPL_CODE.get(L, "EN"), key="opl_vid_langs")
+                _v_langs = [L for L in _OPL_LANG_ORDER if L in _v_langs]
+                _v_secs = _vc2.number_input("Seconds per OPL", min_value=3, max_value=30, value=7, step=1, key="opl_vid_secs")
+                _v_n = len(_v_list) * len(_v_langs)
+                _v_dur = _v_n * int(_v_secs)
+                st.caption(f"{_v_n} slides × {int(_v_secs)} s = **{_v_dur // 60} min {_v_dur % 60:02d} s** per loop.")
+                if st.button(f"🎬 Make video ({_v_n} slides)", key="opl_vid_build", disabled=not _v_n, type="primary"):
+                    import tempfile as _vtmp, shutil as _vsh, numpy as _vnp
+                    from PIL import Image as _VImg
+                    st.session_state.pop("opl_vid_bytes", None)
+                    _vdir = _vtmp.mkdtemp(prefix="opl_vid_")
+                    _vprog = st.progress(0.0, text="Making slides...")
+                    _v_skip, _v_fail, _v_made, _v_step = [], [], [], 0
+                    try:
+                        # 1) slides to disk, one OPL at a time (photos loaded once per OPL)
+                        for _oi, _o in enumerate(_v_list):
+                            _oid = _o.get("opl_id") or str(_o["id"])
+                            try:
+                                _full = {**_o, **_opl_fetch_images(_o["id"])}
+                                if not isinstance(_o.get("translations"), dict):
+                                    _multi, _mok = _opl_all_languages(_full)
+                                    if _mok and _opl_save_translations(_o, _multi):
+                                        _full["translations"] = {L: _multi[L] for L in _OPL_LANG_ORDER if L}
+                            except Exception as _e:
+                                _v_fail.append(f"{_oid}: {_e}"); _v_step += len(_v_langs); continue
+                            for _li, _L in enumerate(_v_langs):
+                                try:
+                                    _txt, _ok = _opl_text_in(_full, _L)
+                                    if not _ok:
+                                        _v_skip.append(f"{_oid} ({_OPL_CODE[_L]})")
+                                    else:
+                                        _sl = generate_opl_slide(_full, lang=_L, tr=(_txt if _L else None),
+                                                                 text_size=max(10, _opl_fsize * 0.8)).getvalue()
+                                        _p = os.path.join(_vdir, f"{_li:02d}_{_oi:05d}.jpg")   # language first, like the ZIP
+                                        with open(_p, "wb") as _fh:
+                                            _fh.write(_opl_pdf_to_slide(_sl))
+                                        _v_made.append(_p)
+                                except Exception as _e:
+                                    _v_fail.append(f"{_oid} ({_OPL_CODE.get(_L, 'EN')}): {_e}")
+                                _v_step += 1
+                                _vprog.progress(0.7 * _v_step / max(_v_n, 1), text=f"Making slides... {_v_step}/{_v_n}")
+                        # 2) encode: H.264 MP4, 1920×1080 — plays on any TV / USB player
+                        if _v_made:
+                            import imageio_ffmpeg as _iff
+                            _vout = os.path.join(_vdir, "slideshow.mp4")
+                            _fps = 5
+                            _wr = _iff.write_frames(_vout, (1920, 1080), fps=_fps, codec="libx264", pix_fmt_out="yuv420p",
+                                                    macro_block_size=8, quality=None,
+                                                    output_params=["-preset", "veryfast", "-tune", "stillimage",
+                                                                   "-crf", "22", "-movflags", "+faststart"])
+                            _wr.send(None)
+                            _slides = sorted(_v_made)
+                            for _k, _p in enumerate(_slides):
+                                _frame = _vnp.ascontiguousarray(_vnp.asarray(_VImg.open(_p).convert("RGB")))
+                                for _ in range(int(_v_secs) * _fps):
+                                    _wr.send(_frame)
+                                _vprog.progress(0.7 + 0.3 * (_k + 1) / len(_slides), text=f"Making video... {_k + 1}/{len(_slides)}")
+                            _wr.close()
+                            with open(_vout, "rb") as _fh:
+                                st.session_state["opl_vid_bytes"] = _fh.read()
+                            st.session_state["opl_vid_name"] = f"OPL_Slideshow_{datetime.now():%Y-%m-%d}.mp4"
+                    except Exception as _e:
+                        st.error(f"Could not make the video: {_e}")
+                    finally:
+                        _vsh.rmtree(_vdir, ignore_errors=True)
+                        _vprog.empty()
+                    if st.session_state.get("opl_vid_bytes"):
+                        st.success(f"✅ Video ready: {len(_v_made)} slides, "
+                                   f"{len(st.session_state['opl_vid_bytes']) / 1_048_576:.1f} MB.")
+                    if _v_skip:
+                        st.warning(f"⚠️ {len(_v_skip)} slide(s) left out — translation unavailable: " + ", ".join(_v_skip))
+                    if _v_fail:
+                        st.error("❌ Not in the video:\n\n" + "\n\n".join(_v_fail))
+                if st.session_state.get("opl_vid_bytes"):
+                    st.download_button("📥 Download video (MP4)", data=st.session_state["opl_vid_bytes"],
+                                       file_name=st.session_state.get("opl_vid_name", "OPL_Slideshow.mp4"),
+                                       mime="video/mp4", key="opl_vid_dl", type="primary")
             st.divider()
 
             for opl in filtered_opls:
