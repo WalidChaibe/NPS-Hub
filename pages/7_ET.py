@@ -1598,6 +1598,33 @@ with tab6:
         except Exception:
             return False   # column not created yet — translations stay live
 
+    _OPL_CODE = {None: "EN", "ar": "AR", "hi": "HI", "bn": "BN", "tl": "TL", "si": "SI", "ml": "ML"}
+
+    def _opl_file_stem(o, L):
+        """'AR - OPL-AM-004 - Motor Shafts' — language first, so files sort by language."""
+        import re as _re
+        _subj = _re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(o.get("subject") or "")).strip()[:60]
+        return f"{_OPL_CODE.get(L, 'EN')} - {o.get('opl_id') or o.get('id')} - {_subj}"
+
+    def _opl_pdf_to_slide(pdf_bytes, W=1920, H=1080):
+        """First PDF page → 1920×1080 JPG (white bars at the sides) for TV slideshows."""
+        try:
+            import pymupdf as _mu
+        except ImportError:
+            import fitz as _mu
+        from PIL import Image as _PILImage
+        _doc = _mu.open(stream=pdf_bytes, filetype="pdf")
+        _pg = _doc[0]
+        _zoom = min(W / _pg.rect.width, H / _pg.rect.height)
+        _pix = _pg.get_pixmap(matrix=_mu.Matrix(_zoom, _zoom), alpha=False)
+        _im = _PILImage.frombytes("RGB", (_pix.width, _pix.height), _pix.samples)
+        _cv = _PILImage.new("RGB", (W, H), "white")
+        _cv.paste(_im, ((W - _im.width) // 2, (H - _im.height) // 2))
+        _out = _opl_io.BytesIO()
+        _cv.save(_out, "JPEG", quality=90)
+        _doc.close()
+        return _out.getvalue()
+
     def _opl_draft_id():
         import uuid
         return "DRAFT-" + uuid.uuid4().hex[:8].upper()   # real OPL ID is given at approval
@@ -1718,48 +1745,69 @@ with tab6:
 
             st.caption(f"{_T('Showing')} **{len(filtered_opls)}** / **{len(opl_list)}** OPLs")
 
-            # ── ZIP: one PDF per OPL, all 7 languages on each page ──
+            # ── ZIP: every OPL in every language, one flat ZIP, file names start with the language ──
             with st.expander(f"📦 {_T('Download these OPLs as ZIP')} ({len(filtered_opls)})", expanded=False):
-                st.caption(f"One PDF per OPL with all 7 languages, for the OPLs matching the filters above. "
-                           f"Body text size: {_opl_fsize / 2:g} pt (🔠 Text size slider).")
                 _zip_list = [o for o in filtered_opls if _opl_status(o) == "Approved"]
-                if st.button(f"⚙️ Build ZIP ({len(_zip_list)} PDFs)", key="opl_zip_build", disabled=not _zip_list):
-                    import zipfile as _opl_zip, re as _opl_re
+                _zfmt = st.radio("Format", ["🖼️ Images for slideshow (JPG 1920×1080)", "📄 PDF"],
+                                 horizontal=True, key="opl_zip_fmt")
+                _zjpg = _zfmt.startswith("🖼️")
+                _zlangs = st.multiselect("Languages", _OPL_LANG_ORDER, default=_OPL_LANG_ORDER,
+                                         format_func=lambda L: _OPL_CODE.get(L, "EN"), key="opl_zip_langs")
+                _zlangs = [L for L in _OPL_LANG_ORDER if L in _zlangs]   # keep a fixed order
+                _njobs = len(_zip_list) * len(_zlangs)
+                st.caption(f"{len(_zip_list)} OPLs × {len(_zlangs)} languages = {_njobs} files, all in one ZIP. "
+                           f"Names start with the language (AR - …, EN - …) so a slideshow plays one language at a time. "
+                           f"Body text size: {_opl_fsize / 2:g} pt (🔠 Text size slider).")
+                if st.button(f"⚙️ Build ZIP ({_njobs} files)", key="opl_zip_build", disabled=not _njobs):
+                    import zipfile as _opl_zip
                     st.session_state.pop("opl_zip_bytes", None)
                     _zbuf = _opl_io.BytesIO()
-                    _prog = st.progress(0.0, text="Building PDFs...")
-                    _fails, _not_tr, _built = [], [], 0
+                    _prog = st.progress(0.0, text="Building...")
+                    _fails, _not_tr, _built, _step = [], [], 0, 0
                     with _opl_zip.ZipFile(_zbuf, "w", _opl_zip.ZIP_DEFLATED) as _zf:
-                        for _i, _o in enumerate(_zip_list, 1):
+                        for _o in _zip_list:
                             _oid = _o.get("opl_id") or str(_o["id"])
-                            _nm = _opl_re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", f"{_oid}_{_o.get('subject', '')}").strip()[:80]
                             try:
                                 _full = {**_o, **_opl_fetch_images(_o["id"])}
-                                _multi, _ok = _opl_all_languages(_full)
-                                if _ok and not isinstance(_o.get("translations"), dict):
-                                    _opl_save_translations(_o, _multi)
-                                if not _ok:
-                                    _not_tr.append(_oid)
-                                _pdf = generate_opl_pdf(_full, body_size=_opl_fsize / 2, multi=_multi if _ok else None)
-                                _zf.writestr(_nm + ("" if _ok else "_ENGLISH_ONLY") + ".pdf", _pdf.getvalue())
-                                _built += 1
+                                if not isinstance(_o.get("translations"), dict):   # older OPL: translate once and save
+                                    _multi, _mok = _opl_all_languages(_full)
+                                    if _mok and _opl_save_translations(_o, _multi):
+                                        _full["translations"] = {L: _multi[L] for L in _OPL_LANG_ORDER if L}
                             except Exception as _e:
-                                _fails.append(f"{_oid}: {_e}")
-                            _prog.progress(_i / len(_zip_list), text=f"Building PDFs... {_i}/{len(_zip_list)}")
+                                _fails.append(f"{_oid} (all languages): {_e}")
+                                _step += len(_zlangs); continue
+                            for _L in _zlangs:
+                                try:
+                                    _txt, _ok = _opl_text_in(_full, _L)
+                                    if not _ok:   # never print English text under another language's name
+                                        _not_tr.append(f"{_oid} ({_OPL_CODE[_L]})")
+                                    else:
+                                        _pdf = generate_opl_pdf(_full, lang=_L, tr=(_txt if _L else None),
+                                                                body_size=_opl_fsize / 2).getvalue()
+                                        if _zjpg:
+                                            _zf.writestr(_opl_file_stem(_full, _L) + ".jpg", _opl_pdf_to_slide(_pdf))
+                                        else:
+                                            _zf.writestr(_opl_file_stem(_full, _L) + ".pdf", _pdf)
+                                        _built += 1
+                                except Exception as _e:
+                                    _fails.append(f"{_oid} ({_OPL_CODE.get(_L, 'EN')}): {_e}")
+                                _step += 1
+                                _prog.progress(_step / _njobs, text=f"Building... {_step}/{_njobs}")
                         _rep = [f"OPL export — {datetime.now():%Y-%m-%d %H:%M}",
-                                f"OPLs: {len(_zip_list)} | PDFs built: {_built} | Body text size: {_opl_fsize / 2:g} pt"]
+                                f"OPLs: {len(_zip_list)} | Languages: {', '.join(_OPL_CODE[L] for L in _zlangs)} | "
+                                f"Files built: {_built} of {_njobs} | Format: {'JPG' if _zjpg else 'PDF'}"]
                         if _not_tr:
-                            _rep += ["", "Translation unavailable — English only, file name ends in _ENGLISH_ONLY:"] + _not_tr
+                            _rep += ["", "Not built — translation unavailable (build again later):"] + _not_tr
                         if _fails:
-                            _rep += ["", "FAILED — not in this ZIP:"] + _fails
+                            _rep += ["", "FAILED:"] + _fails
                         _zf.writestr("_report.txt", "\n".join(_rep))
                     st.session_state["opl_zip_bytes"] = _zbuf.getvalue()
-                    st.session_state["opl_zip_name"] = f"OPLs_{datetime.now():%Y-%m-%d}.zip"
+                    st.session_state["opl_zip_name"] = f"OPLs_{'slides' if _zjpg else 'pdf'}_{datetime.now():%Y-%m-%d}.zip"
                     _prog.empty()
-                    st.success(f"✅ ZIP ready: {_built} of {len(_zip_list)} PDFs "
+                    st.success(f"✅ ZIP ready: {_built} of {_njobs} files "
                                f"({len(st.session_state['opl_zip_bytes']) / 1_048_576:.1f} MB). Details in _report.txt inside the ZIP.")
                     if _not_tr:
-                        st.warning(f"⚠️ {len(_not_tr)} OPL(s) are English only (translator unavailable) — build again in a few minutes.")
+                        st.warning(f"⚠️ {len(_not_tr)} file(s) skipped — translation unavailable. Build again in a few minutes.")
                     if _fails:
                         st.error("❌ These could not be built:\n\n" + "\n\n".join(_fails))
                 if st.session_state.get("opl_zip_bytes"):
@@ -1806,16 +1854,19 @@ with tab6:
                     if _opened:
                         with st.spinner(_T("Loading images...")):
                             opl = {**opl, **_opl_fetch_images(opl["id"])}
-                        # PDF: all 7 languages on one page (saved translations; made once if missing)
-                        with st.spinner(_T("Translating...")):
-                            _multi, _ok = _opl_all_languages(opl)
-                        if _ok and not isinstance(opl.get("translations"), dict):
-                            if _opl_save_translations(opl, _multi):
+                        # Older OPL without saved translations: translate once into all languages and save
+                        if not isinstance(opl.get("translations"), dict):
+                            with st.spinner(_T("Translating...")):
+                                _multi, _mok = _opl_all_languages(opl)
+                            if _mok and _opl_save_translations(opl, _multi):
                                 opl["translations"] = {L: _multi[L] for L in _OPL_LANG_ORDER if L}
+                        # PDF in the page language (full-size photos)
+                        _txt, _ok = _opl_text_in(opl, _UI_LANG)
                         try:
-                            pdf_buf = generate_opl_pdf(opl, body_size=_opl_fsize / 2, multi=_multi if _ok else None)
+                            pdf_buf = generate_opl_pdf(opl, lang=(_UI_LANG if _ok else None),
+                                                       tr=(_txt if (_UI_LANG and _ok) else None), body_size=_opl_fsize / 2)
                             c2.download_button("📥 PDF", data=pdf_buf,
-                                file_name=f"OPL_{opl.get('opl_id','')}_{opl['subject'].replace(' ','_')}{'' if _ok else '_ENGLISH_ONLY'}.pdf",
+                                file_name=_opl_file_stem(opl, _UI_LANG if _ok else None) + ".pdf",
                                 mime="application/pdf", key=f"opl_dl_{opl['id']}")
                         except Exception as e:
                             c2.warning(f"PDF error: {e}")
@@ -1906,7 +1957,6 @@ with tab6:
                 horizontal=True, key="opl_layout_mode",
                 help="Bad/Good Practice: shows ❌ bad and ✅ good examples. General Knowledge: shows images with comments.",
             )
-            st.info("✍️ " + _T("Keep each description to one short sentence — the printed OPL shows all 7 languages."))
             st.divider()
 
             # Form version: after a save every field (photos included) starts empty again
