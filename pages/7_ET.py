@@ -1475,6 +1475,7 @@ with tab6:
         "Replace Image 1", "Replace Image 2", "Sent back by the plant manager",
         "Waiting for the plant manager's approval.", "Discard draft",
         "This was just saved — ignored the second click.",
+        "Search name...", "...or type a name", "...other names (comma separated)", "Trained operators",
     ] + OPL_TYPES + OPL_CATEGORIES
 
     def _opl_ui_build(lang):
@@ -1624,6 +1625,59 @@ with tab6:
         _cv.save(_out, "JPEG", quality=90)
         _doc.close()
         return _out.getvalue()
+
+    # ── Employees for the name dropdowns (Supabase table et_employees, refreshed from the HR report) ──
+    @st.cache_data(show_spinner=False, ttl=600)
+    def _opl_load_employees():
+        try:
+            res = supabase.table("et_employees").select("person_number,person_name,organization,position_name") \
+                          .order("person_name").execute()
+            return res.data or []
+        except Exception:
+            return []   # table not created yet → plain text boxes
+
+    def _opl_short_org(org):
+        o = str(org or "").replace("-Easternpak", "").replace("Plant Direct-", "").replace("Plant Direct ", "")
+        return o.strip()
+
+    _opl_emps     = _opl_load_employees()
+    _opl_emp_name = sorted({str(e.get("person_name") or "").strip() for e in _opl_emps if e.get("person_name")})
+    _opl_emp_set  = set(_opl_emp_name)
+    _opl_emp_lbl  = {}
+    for _e in _opl_emps:
+        _n = str(_e.get("person_name") or "").strip()
+        if _n and _n not in _opl_emp_lbl:
+            _opl_emp_lbl[_n] = f"{_n} · {_opl_short_org(_e.get('organization'))}"
+
+    def _opl_name_pick(box, label, key, current=""):
+        """One name: searchable dropdown of employees (type part of a name, e.g. 'awas')
+        + a text box to type any other name. The typed name wins."""
+        current = str(current or "").strip()
+        if not _opl_emp_name:
+            return box.text_input(label, value=current, key=key + "_tx").strip()
+        sel = box.selectbox(label, _opl_emp_name,
+                            index=_opl_emp_name.index(current) if current in _opl_emp_set else None,
+                            placeholder="🔍 " + _T("Search name..."),
+                            format_func=lambda n: _opl_emp_lbl.get(n, n), key=key + "_sel")
+        typed = box.text_input(_T("...or type a name"),
+                               value="" if current in _opl_emp_set else current, key=key + "_tx")
+        return (typed.strip() or sel or "").strip()
+
+    def _opl_names_pick(box, label, key, current_csv=""):
+        """Several names (trained operators): searchable multi-select + free text. Returns 'A, B, C'."""
+        cur = [x.strip() for x in str(current_csv or "").split(",") if x.strip()]
+        if not _opl_emp_name:
+            return box.text_input(label, value=", ".join(cur), key=key + "_tx").strip()
+        sel = box.multiselect(label, _opl_emp_name, default=[x for x in cur if x in _opl_emp_set],
+                              placeholder="🔍 " + _T("Search name..."),
+                              format_func=lambda n: _opl_emp_lbl.get(n, n), key=key + "_ms")
+        typed = box.text_input(_T("...other names (comma separated)"),
+                               value=", ".join(x for x in cur if x not in _opl_emp_set), key=key + "_tx")
+        out = []
+        for n in list(sel) + [x.strip() for x in typed.split(",") if x.strip()]:
+            if n not in out:
+                out.append(n)
+        return ", ".join(out)
 
     def _opl_draft_id():
         import uuid
@@ -1879,7 +1933,7 @@ with tab6:
                     # ── Seen & Understood ──
                     st.divider()
                     if st.checkbox("👁️ " + _T("Seen and Understood — Edit"), key=f"seen_toggle_{opl['id']}"):
-                        new_ops = st.text_input(_T("Operators (comma separated)"), value=opl.get("operators", ""), key=f"ops_{opl['id']}")
+                        new_ops = _opl_names_pick(st, "👥 " + _T("Trained operators"), f"ops_{opl['id']}", opl.get("operators", ""))
                         if st.button("💾 " + _T("Save"), key=f"ops_save_{opl['id']}"):
                             supabase.table("et_opls").update({"operators": new_ops}).eq("id", opl["id"]).execute()
                             st.success(_T("Saved!")); st.rerun()
@@ -1915,11 +1969,11 @@ with tab6:
                                 st.divider()
                                 st.markdown("**📋 Footer**")
                                 ff1, ff2, ff3 = st.columns(3)
-                                e_prep_by    = ff1.text_input("Prepared By",    value=opl.get("prepared_by",""),       key=f"e_pb_{opl['id']}")
+                                e_prep_by    = _opl_name_pick(ff1, "Prepared By", f"e_pb_{opl['id']}", opl.get("prepared_by",""))
                                 e_prep_dt    = ff1.text_input("Date",           value=opl.get("prepared_date",""),     key=f"epd_{opl['id']}")
                                 e_appr_by    = ff2.text_input("Approved By",    value=opl.get("approved_by",""),       key=f"e_ab_{opl['id']}")
                                 e_appr_dt    = ff2.text_input("Date",           value=opl.get("approved_date",""),     key=f"ead_{opl['id']}")
-                                e_adm_by     = ff3.text_input("Administered By",value=opl.get("administered_by",""),   key=f"e_adb_{opl['id']}")
+                                e_adm_by     = _opl_name_pick(ff3, "Administered By", f"e_adb_{opl['id']}", opl.get("administered_by",""))
                                 e_adm_dt     = ff3.text_input("Date",           value=opl.get("administered_date",""), key=f"eadd_{opl['id']}")
 
                                 if st.form_submit_button("💾 Save Changes (back to approval)", type="primary"):
@@ -1949,6 +2003,43 @@ with tab6:
         if not can_edit:
             st.warning("🔒 " + _T("Only Pillar Leader or Plant Manager can create OPLs."))
         else:
+            if _can_manage:
+                with st.expander(f"👥 Employee list for the name dropdowns — {len(_opl_emp_name)} names"):
+                    st.caption("Upload the HR 'Employee Details Report' (Excel). It replaces the list. "
+                               "Employees with a termination date are left out of the dropdowns (they are listed below).")
+                    if st.session_state.get("opl_emp_flash"):
+                        st.success(st.session_state.pop("opl_emp_flash"))
+                    _emp_file = st.file_uploader("HR Employee Details Report (.xlsx)", type=["xlsx", "xls"], key="opl_emp_file")
+                    if _emp_file and st.button("🔄 Replace employee list", key="opl_emp_btn"):
+                        try:
+                            _raw = pd.read_excel(_opl_io.BytesIO(_emp_file.getvalue()), header=None)
+                            _hdr = next(i for i in range(min(10, len(_raw)))
+                                        if "Person_Name" in [str(v).strip() for v in _raw.iloc[i].tolist()])
+                            _edf = pd.read_excel(_opl_io.BytesIO(_emp_file.getvalue()), header=_hdr)
+                            _edf = _edf[_edf["Person_Name"].notna()].copy()
+                            _left = _edf[_edf["Termination_Date"].notna()] if "Termination_Date" in _edf.columns else _edf.iloc[0:0]
+                            _act  = _edf.drop(_left.index)
+                            _rows = [{
+                                "person_number": (str(r.get("Person_Number")).strip().removesuffix(".0")
+                                                  if pd.notna(r.get("Person_Number")) else " ".join(str(r["Person_Name"]).split())),
+                                "person_name":   " ".join(str(r["Person_Name"]).split()),
+                                "organization":  str(r.get("Organization_Name") or "").strip(),
+                                "position_name": str(r.get("Position_Name") or "").strip(),
+                            } for _, r in _act.iterrows()]
+                            supabase.table("et_employees").delete().neq("person_number", "__none__").execute()
+                            if _rows:
+                                supabase.table("et_employees").insert(_rows).execute()
+                            _opl_load_employees.clear()
+                            st.session_state["opl_emp_flash"] = (
+                                f"✅ {len(_rows)} employees loaded."
+                                + (" Left out (termination date): " + ", ".join(_left["Person_Name"].astype(str).tolist())
+                                   if len(_left) else ""))
+                            st.rerun()
+                        except StopIteration:
+                            st.error("Could not find the 'Person_Name' column in the first 10 rows of the file.")
+                        except Exception as e:
+                            st.error(f"Error: {e}")
+
             st.markdown("#### ➕ " + _T("New One Point Lesson"))
             st.markdown("#### " + _T("Select OPL Layout Type"))
             layout_mode = st.radio(
@@ -2004,12 +2095,12 @@ with tab6:
                 st.divider()
                 st.markdown("### 📋 " + _T("Footer"))
                 ff1, ff2, ff3 = st.columns(3)
-                prepared_by       = ff1.text_input(_T("Prepared By"), key=f"opl_c_prep_by_{_fv}")
+                prepared_by       = _opl_name_pick(ff1, _T("Prepared By"), f"opl_c_prep_by_{_fv}")
                 prepared_date     = ff1.text_input(_T("Date"), key=f"prep_date_{_fv}")
                 ff2.caption(f"{_T('Approved By')}: filled at approval")
-                administered_by   = ff3.text_input(_T("Administered By"), key=f"opl_c_adm_by_{_fv}")
+                administered_by   = _opl_name_pick(ff3, _T("Administered By"), f"opl_c_adm_by_{_fv}")
                 administered_date = ff3.text_input(_T("Date"), key=f"adm_date_{_fv}")
-                operators = st.text_input(_T("Operators (comma separated)"), placeholder="John, Sarah, Mike", key=f"opl_c_ops_{_fv}")
+                operators = _opl_names_pick(st, "👥 " + _T("Trained operators"), f"opl_c_ops_{_fv}")
 
                 _sb1, _sb2 = st.columns(2)
                 _save_inc = _sb1.form_submit_button("💾 " + _T("Save as incomplete"))
