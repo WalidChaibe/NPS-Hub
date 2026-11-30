@@ -1445,6 +1445,144 @@ with tab6:
         buf.seek(0)
         return buf
 
+    def generate_opl_slide(opl, lang=None, tr=None, text_size=13):
+        """16:9 TV slide (960×540 pt → 1920×1080 px). Compact header, no sign-off grid,
+        photos get most of the screen. The printed PDF layout is unchanged."""
+        tr = tr or {}
+        if lang and not _opl_pdf_fonts_ready(lang):
+            lang, tr = None, {}
+        def _f(k):
+            v = tr.get(k)
+            return v if v is not None else (opl.get(k, "") or "")
+        W, H, M = 960, 540, 10
+        buf = _opl_io.BytesIO()
+        c = _opl_canvas.Canvas(buf, pagesize=(W, H))
+        c.setFillColor(white); c.rect(0, 0, W, H, fill=1, stroke=0)
+
+        # ── Header: logo | subject | OPL ID · pillar · type ──
+        hh = 50
+        hy = H - M - hh
+        logo_w, id_w = 130, 200
+        c.setStrokeColor(_opl_hc("#BBBBBB"))
+        c.setFillColor(_opl_hc("#F5F5F5")); c.rect(M, hy, logo_w, hh, fill=1, stroke=1)
+        try:
+            c.drawImage(_opl_ir(_opl_io.BytesIO(_opl_b64.b64decode(_OPL_LOGO_B64))), M + 5, hy + 5,
+                        width=logo_w - 10, height=hh - 10, preserveAspectRatio=True, mask="auto")
+        except Exception:
+            pass
+        sx, sw = M + logo_w, W - 2 * M - logo_w - id_w
+        c.setFillColor(_opl_hc("#1F4E79")); c.rect(sx, hy, sw, hh, fill=1, stroke=0)
+        c.setFillColor(white)
+        _subj = (_opl_pdf_wrap(_f("subject"), lang, 20, sw - 20, bold=True) or [""])
+        _subj_txt = _subj[0] + (" …" if len(_subj) > 1 else "")
+        _opl_pdf_draw(c, sx + sw / 2, hy + hh / 2 - 7, _subj_txt, lang, 20, bold=True, align="centre")
+        ix = sx + sw
+        c.setFillColor(_opl_hc("#EEF2F7")); c.setStrokeColor(_opl_hc("#BBBBBB")); c.rect(ix, hy, id_w, hh, fill=1, stroke=1)
+        c.setFillColor(black); c.setFont("Helvetica-Bold", 15)
+        c.drawString(ix + 8, hy + hh - 20, str(opl.get("opl_id") or ""))
+        c.setFillColor(_opl_hc("#555555")); c.setFont("Helvetica", 9)
+        _meta = " · ".join(x for x in [str(opl.get("pillar") or ""), str(opl.get("opl_type") or ""),
+                                       str(opl.get("machine") or "")] if x and x != "None")
+        c.drawString(ix + 8, hy + 10, _meta[:42])
+        if lang:
+            c.setFont("Helvetica-Bold", 8); c.setFillColor(_opl_hc("#1F4E79"))
+            c.drawRightString(ix + id_w - 6, hy + hh - 12, _OPL_LANG_NAME.get(lang, "").upper())
+
+        # ── Footer: one thin line (who prepared / approved) ──
+        fh = 16
+        c.setFillColor(_opl_hc("#666666")); c.setFont("Helvetica", 8)
+        _foot = " · ".join(x for x in [
+            f"Prepared: {opl.get('prepared_by')}" if opl.get("prepared_by") else "",
+            f"Approved: {opl.get('approved_by')} {opl.get('approved_date') or ''}".strip() if opl.get("approved_by") else "",
+            f"Administered: {opl.get('administered_by')}" if opl.get("administered_by") else "",
+            f"Plant: {opl.get('plant') or 'Easternpak'}"] if x)
+        c.drawCentredString(W / 2, M + 4, _foot[:160])
+
+        # ── Body: two columns ──
+        band = 24
+        body_top = hy - 6
+        body_bot = M + fh
+        col_gap = 8
+        col_w = (W - 2 * M - col_gap) / 2
+        _is_gk = opl.get("layout_mode", "bad_good") == "general_knowledge"
+        _gk_l, _gk_r = _OPL_GK_LABELS.get(lang, _OPL_GK_LABELS[None])
+        for ci, (cx, bg, fg, lbl) in enumerate([
+            (M,                    "#D0E8FF" if _is_gk else "#FFCCCC", "#003366" if _is_gk else "#CC0000", _gk_l if _is_gk else "X"),
+            (M + col_w + col_gap,  "#D0E8FF" if _is_gk else "#CCFFCC", "#003366" if _is_gk else "#006400", _gk_r if _is_gk else "✓"),
+        ]):
+            c.setFillColor(_opl_hc(bg)); c.setStrokeColor(_opl_hc("#999999"))
+            c.rect(cx, body_top - band, col_w, band, fill=1, stroke=1)
+            c.setFillColor(_opl_hc(fg))
+            if _is_gk:
+                _opl_pdf_draw(c, cx + col_w / 2, body_top - band + 7, lbl, lang, 13, bold=True, align="centre")
+            else:
+                c.setFont("Helvetica-Bold", 20); c.drawCentredString(cx + col_w / 2, body_top - band + 5, lbl)
+            c.setStrokeColor(_opl_hc("#999999"))
+            c.rect(cx, body_bot, col_w, body_top - band - body_bot, fill=0, stroke=1)
+
+        def _img(b64s):
+            if not b64s: return None
+            try: return _opl_io.BytesIO(_opl_compress(_opl_b64.b64decode(b64s)))
+            except Exception: return None
+
+        def _side(cx, t1, i1, t2, i2):
+            slots = [(t, i) for t, i in ((t1, i1), (t2, i2)) if t or i]
+            if not slots: return
+            # Two photos: side by side if any is portrait (phone photos stay large),
+            # stacked if both are landscape
+            top, bot = body_top - band, body_bot
+            pad = 6
+            n = len(slots)
+            def _landscape(im):
+                if im is None: return True
+                try:
+                    from PIL import Image as _PI
+                    w_, h_ = _PI.open(im).size; im.seek(0)
+                    return w_ >= h_
+                except Exception:
+                    return True
+            stacked = n == 2 and all(_landscape(i) for _, i in slots)
+            sw_ = col_w if stacked else (col_w - pad) / n
+            sh_ = (top - bot) / n if stacked else (top - bot)
+            for k, (txt, img) in enumerate(slots):
+                if stacked:
+                    x0, w0 = cx, col_w
+                    top_k = top - k * sh_
+                    bot_k = top_k - sh_
+                else:
+                    x0 = cx + k * sw_ + (pad / 2 if n > 1 else 0)
+                    w0 = sw_ - (pad / 2 if n > 1 else 0)
+                    top_k, bot_k = top, bot
+                y = top_k - pad - text_size
+                lh = text_size * 1.3
+                if txt:
+                    lines = _opl_pdf_wrap(txt, lang, text_size, w0 - 2 * pad)
+                    max_l = max(1, int(((top_k - bot_k) * 0.28) // lh))
+                    if len(lines) > max_l:
+                        lines = lines[:max_l]; lines[-1] += " …"
+                    c.setFillColor(black)
+                    for ln in lines:
+                        if lang == "ar":
+                            _opl_pdf_draw(c, x0 + w0 - pad, y, ln, lang, text_size, align="right")
+                        else:
+                            _opl_pdf_draw(c, x0 + pad, y, ln, lang, text_size)
+                        y -= lh
+                if img:
+                    ih = (y + text_size * 0.3) - bot_k - pad
+                    if ih > 20:
+                        try:
+                            c.drawImage(_opl_ir(img), x0 + pad, bot_k + pad, width=w0 - 2 * pad, height=ih,
+                                        preserveAspectRatio=True, anchor="c", mask="auto")
+                        except Exception:
+                            pass
+
+        _side(M, _f("bad_text_1"), _img(opl.get("bad_image_1")), _f("bad_text_2"), _img(opl.get("bad_image_2")))
+        _side(M + col_w + col_gap, _f("good_text_1"), _img(opl.get("good_image_1")),
+              _f("good_text_2"), _img(opl.get("good_image_2")))
+        c.save()
+        buf.seek(0)
+        return buf
+
     # ── UI ──
     # ════════ Page language — for operators who don't read English ════════
     # Every label below is translated in ONE request per language, then cached.
@@ -1836,11 +1974,13 @@ with tab6:
                                     if not _ok:   # never print English text under another language's name
                                         _not_tr.append(f"{_oid} ({_OPL_CODE[_L]})")
                                     else:
-                                        _pdf = generate_opl_pdf(_full, lang=_L, tr=(_txt if _L else None),
-                                                                body_size=_opl_fsize / 2).getvalue()
-                                        if _zjpg:
-                                            _zf.writestr(_opl_file_stem(_full, _L) + ".jpg", _opl_pdf_to_slide(_pdf))
+                                        if _zjpg:   # TV layout: 16:9, compact header, big photos
+                                            _slide = generate_opl_slide(_full, lang=_L, tr=(_txt if _L else None),
+                                                                        text_size=max(10, _opl_fsize * 0.8)).getvalue()
+                                            _zf.writestr(_opl_file_stem(_full, _L) + ".jpg", _opl_pdf_to_slide(_slide))
                                         else:
+                                            _pdf = generate_opl_pdf(_full, lang=_L, tr=(_txt if _L else None),
+                                                                    body_size=_opl_fsize / 2).getvalue()
                                             _zf.writestr(_opl_file_stem(_full, _L) + ".pdf", _pdf)
                                         _built += 1
                                 except Exception as _e:
